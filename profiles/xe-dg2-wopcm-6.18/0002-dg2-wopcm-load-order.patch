@@ -1,0 +1,52 @@
+From ccdd12d06dd494a9e0a7789131ddf7ab682edc39 Mon Sep 17 00:00:00 2001
+From: Kernel patches backport <backport@example.invalid>
+Date: Mon, 28 Dec 2026 23:13:45 +0000
+Subject: [PATCH] drm/xe: backport WOPCM programming order for DG2
+
+Based on commit 4d7e1f065889 ("drm/xe/wopcm: Simplify GuC WOPCM programming") by Daniele Ceraolo Spurio (Intel).
+
+Adapt reset/resume ordering for DG2. Keep the 6.18 WOPCM module,
+layout checks, and error propagation. Other platforms are unchanged.
+---
+ drivers/gpu/drm/xe/xe_gt.c | 9 ++++++---
+ drivers/gpu/drm/xe/xe_uc.c | 7 +++++++
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/xe/xe_gt.c b/drivers/gpu/drm/xe/xe_gt.c
+index ed42ba5..4cba190 100644
+--- a/drivers/gpu/drm/xe/xe_gt.c
++++ b/drivers/gpu/drm/xe/xe_gt.c
+@@ -811,9 +811,12 @@ static int do_gt_restart(struct xe_gt *gt)
+ 	xe_gt_mcr_set_implicit_defaults(gt);
+ 	xe_reg_sr_apply_mmio(&gt->reg_sr, gt);
+ 
+-	err = xe_wopcm_init(&gt->uc.wopcm);
+-	if (err)
+-		return err;
++	/* DG2 programs WOPCM after GuC sanitization in xe_uc_load_hw(). */
++	if (gt_to_xe(gt)->info.platform != XE_DG2) {
++		err = xe_wopcm_init(&gt->uc.wopcm);
++		if (err)
++			return err;
++	}
+ 
+ 	for_each_hw_engine(hwe, gt, id)
+ 		xe_hw_engine_enable_ring(hwe);
+diff --git a/drivers/gpu/drm/xe/xe_uc.c b/drivers/gpu/drm/xe/xe_uc.c
+index 367e053..ad1180e 100644
+--- a/drivers/gpu/drm/xe/xe_uc.c
++++ b/drivers/gpu/drm/xe/xe_uc.c
+@@ -196,6 +196,13 @@ int xe_uc_load_hw(struct xe_uc *uc)
+ 	if (IS_SRIOV_VF(uc_to_xe(uc)))
+ 		return vf_uc_load_hw(uc);
+ 
++	/* Program DG2 WOPCM after sanitize/reset and before firmware upload. */
++	if (uc_to_xe(uc)->info.platform == XE_DG2) {
++		ret = xe_wopcm_init(&uc->wopcm);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = xe_huc_upload(&uc->huc);
+ 	if (ret)
+ 		return ret;

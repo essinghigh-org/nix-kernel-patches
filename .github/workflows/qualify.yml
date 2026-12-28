@@ -1,0 +1,43 @@
+name: Kernel qualification
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free space for the kernel build
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = false
+      - name: Verify exact source and patch order
+        run: nix build --no-write-lock-file --no-link .#sourceCheck
+      - name: Build kernel and matching ZFS module
+        run: nix build --no-write-lock-file --no-link .#kernel .#kernelModules .#zfs
+      - name: Verify Xe and ZFS module release
+        shell: bash
+        run: |
+          set -euo pipefail
+          xe="$(find "$(nix path-info .#kernelModules)" -name 'xe.ko*' -print -quit)"
+          zfs="$(find "$(nix path-info .#zfs)" -name 'zfs.ko*' -print -quit)"
+          test -n "$xe" && test -n "$zfs"
+          modinfo -F vermagic "$xe" | grep -E '^6\.18\.71( |$)'
+          modinfo -F vermagic "$zfs" | grep -E '^6\.18\.71( |$)'
+          modinfo -F version "$zfs" | grep '^2\.4\.5'

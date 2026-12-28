@@ -1,0 +1,291 @@
+From 8a098cef1a446bcf3f9c9675be2956dbf628d915 Mon Sep 17 00:00:00 2001
+From: Kernel patches backport <backport@example.invalid>
+Date: Mon, 28 Dec 2026 23:13:45 +0000
+Subject: [PATCH] drm/xe: backport hardware WOPCM size for DG2
+
+Based on commit 17615c99ccc8 ("drm/xe/wopcm: Use the size from HW when excluding the wopcm range from GGTT") by Daniele Ceraolo Spurio (Intel).
+
+Adapt the hardware sizing to the 6.18 tile and GGTT interfaces.
+Retain legacy sizing for other platforms and VFs.
+---
+ drivers/gpu/drm/xe/xe_device.c             |  4 ++
+ drivers/gpu/drm/xe/xe_device_types.h       |  3 ++
+ drivers/gpu/drm/xe/xe_ggtt.c               | 11 +++--
+ drivers/gpu/drm/xe/xe_gt_sriov_pf_config.c |  4 +-
+ drivers/gpu/drm/xe/xe_guc.c                |  4 +-
+ drivers/gpu/drm/xe/xe_tile.c               | 52 ++++++++++++++++++++++
+ drivers/gpu/drm/xe/xe_tile.h               |  3 ++
+ drivers/gpu/drm/xe/xe_ttm_stolen_mgr.c     |  4 ++
+ drivers/gpu/drm/xe/xe_wopcm.c              |  3 +-
+ 9 files changed, 77 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/xe/xe_device.c b/drivers/gpu/drm/xe/xe_device.c
+index 8e5c0d7..a8787f1 100644
+--- a/drivers/gpu/drm/xe/xe_device.c
++++ b/drivers/gpu/drm/xe/xe_device.c
+@@ -828,6 +828,10 @@ int xe_device_probe(struct xe_device *xe)
+ 	}
+ 
+ 	for_each_tile(tile, xe, id) {
++		err = xe_tile_wopcm_init(tile);
++		if (err)
++			return err;
++
+ 		err = xe_ggtt_init_early(tile->mem.ggtt);
+ 		if (err)
+ 			return err;
+diff --git a/drivers/gpu/drm/xe/xe_device_types.h b/drivers/gpu/drm/xe/xe_device_types.h
+index 453a4eb..6de9fbe 100644
+--- a/drivers/gpu/drm/xe/xe_device_types.h
++++ b/drivers/gpu/drm/xe/xe_device_types.h
+@@ -184,6 +184,9 @@ struct xe_tile {
+ 		/** @mem.ggtt: Global graphics translation table */
+ 		struct xe_ggtt *ggtt;
+ 
++		/** @mem.wopcm_size: Hardware WOPCM size for this tile */
++		u32 wopcm_size;
++
+ 		/**
+ 		 * @mem.kernel_bb_pool: Pool from which batchbuffers are allocated.
+ 		 *
+diff --git a/drivers/gpu/drm/xe/xe_ggtt.c b/drivers/gpu/drm/xe/xe_ggtt.c
+index 8f722dd..5402e66 100644
+--- a/drivers/gpu/drm/xe/xe_ggtt.c
++++ b/drivers/gpu/drm/xe/xe_ggtt.c
+@@ -28,11 +28,11 @@
+ #include "xe_pm.h"
+ #include "xe_res_cursor.h"
+ #include "xe_sriov.h"
++#include "xe_tile.h"
+ #include "xe_tile_printk.h"
+ #include "xe_tile_sriov_vf.h"
+ #include "xe_tlb_inval.h"
+ #include "xe_wa.h"
+-#include "xe_wopcm.h"
+ 
+ /**
+  * DOC: Global Graphics Translation Table (GGTT)
+@@ -297,7 +297,7 @@ int xe_ggtt_init_early(struct xe_ggtt *ggtt)
+ 	if (!ggtt->wq)
+ 		return -ENOMEM;
+ 
+-	__xe_ggtt_init_early(ggtt, xe_wopcm_size(xe));
++	__xe_ggtt_init_early(ggtt, xe_tile_wopcm_size(ggtt->tile));
+ 
+ 	err = drmm_add_action_or_reset(&xe->drm, ggtt_fini_early, ggtt);
+ 	if (err)
+@@ -530,8 +530,7 @@ void xe_ggtt_node_remove_balloon_locked(struct xe_ggtt_node *node)
+ static void xe_ggtt_assert_fit(struct xe_ggtt *ggtt, u64 start, u64 size)
+ {
+ 	struct xe_tile *tile = ggtt->tile;
+-	struct xe_device *xe = tile_to_xe(tile);
+-	u64 __maybe_unused wopcm = xe_wopcm_size(xe);
++	u64 __maybe_unused wopcm = xe_tile_wopcm_size(tile);
+ 
+ 	xe_tile_assert(tile, start >= wopcm);
+ 	xe_tile_assert(tile, start + size < ggtt->size - wopcm);
+@@ -843,7 +842,7 @@ u64 xe_ggtt_largest_hole(struct xe_ggtt *ggtt, u64 alignment, u64 *spare)
+ {
+ 	const struct drm_mm *mm = &ggtt->mm;
+ 	const struct drm_mm_node *entry;
+-	u64 hole_min_start = xe_wopcm_size(tile_to_xe(ggtt->tile));
++	u64 hole_min_start = xe_tile_wopcm_size(ggtt->tile);
+ 	u64 hole_start, hole_end, hole_size;
+ 	u64 max_hole = 0;
+ 
+@@ -943,7 +942,7 @@ u64 xe_ggtt_print_holes(struct xe_ggtt *ggtt, u64 alignment, struct drm_printer
+ {
+ 	const struct drm_mm *mm = &ggtt->mm;
+ 	const struct drm_mm_node *entry;
+-	u64 hole_min_start = xe_wopcm_size(tile_to_xe(ggtt->tile));
++	u64 hole_min_start = xe_tile_wopcm_size(ggtt->tile);
+ 	u64 hole_start, hole_end, hole_size;
+ 	u64 total = 0;
+ 	char buf[10];
+diff --git a/drivers/gpu/drm/xe/xe_gt_sriov_pf_config.c b/drivers/gpu/drm/xe/xe_gt_sriov_pf_config.c
+index 6344b52..ff65783 100644
+--- a/drivers/gpu/drm/xe/xe_gt_sriov_pf_config.c
++++ b/drivers/gpu/drm/xe/xe_gt_sriov_pf_config.c
+@@ -34,7 +34,7 @@
+ #include "xe_sriov.h"
+ #include "xe_ttm_vram_mgr.h"
+ #include "xe_vram_types.h"
+-#include "xe_wopcm.h"
++#include "xe_tile.h"
+ 
+ #define make_u64_from_u32(hi, lo) ((u64)((u64)(u32)(hi) << 32 | (u32)(lo)))
+ 
+@@ -343,7 +343,7 @@ static int pf_push_full_vf_config(struct xe_gt *gt, unsigned int vfid)
+ 	xe_gt_assert(gt, num_dwords <= max_cfg_dwords);
+ 
+ 	if (vfid == PFID) {
+-		u64 ggtt_start = xe_wopcm_size(gt_to_xe(gt));
++		u64 ggtt_start = xe_tile_wopcm_size(gt_to_tile(gt));
+ 		u64 ggtt_size = gt_to_tile(gt)->mem.ggtt->size - ggtt_start;
+ 
+ 		/* plain PF config data will never include a real GGTT region */
+diff --git a/drivers/gpu/drm/xe/xe_guc.c b/drivers/gpu/drm/xe/xe_guc.c
+index d728034..50436de 100644
+--- a/drivers/gpu/drm/xe/xe_guc.c
++++ b/drivers/gpu/drm/xe/xe_guc.c
+@@ -40,10 +40,10 @@
+ #include "xe_mmio.h"
+ #include "xe_platform_types.h"
+ #include "xe_sriov.h"
++#include "xe_tile.h"
+ #include "xe_uc.h"
+ #include "xe_uc_fw.h"
+ #include "xe_wa.h"
+-#include "xe_wopcm.h"
+ 
+ static u32 guc_bo_ggtt_addr(struct xe_guc *guc,
+ 			    struct xe_bo *bo)
+@@ -60,7 +60,7 @@ static u32 guc_bo_ggtt_addr(struct xe_guc *guc,
+ 	addr = __xe_bo_ggtt_addr(bo, gt_to_tile(guc_to_gt(guc))->id);
+ 
+ 	/* GuC addresses above GUC_GGTT_TOP don't map through the GTT */
+-	xe_assert(xe, addr >= xe_wopcm_size(guc_to_xe(guc)));
++	xe_assert(xe, addr >= xe_tile_wopcm_size(gt_to_tile(guc_to_gt(guc))));
+ 	xe_assert(xe, addr < GUC_GGTT_TOP);
+ 	xe_assert(xe, xe_bo_size(bo) <= GUC_GGTT_TOP - addr);
+ 
+diff --git a/drivers/gpu/drm/xe/xe_tile.c b/drivers/gpu/drm/xe/xe_tile.c
+index d49ba34..fd024ce 100644
+--- a/drivers/gpu/drm/xe/xe_tile.c
++++ b/drivers/gpu/drm/xe/xe_tile.c
+@@ -4,22 +4,29 @@
+  */
+ 
+ #include <linux/fault-inject.h>
++#include <linux/sizes.h>
+ 
+ #include <drm/drm_managed.h>
+ 
++#include "regs/xe_regs.h"
++#include "xe_assert.h"
+ #include "xe_bo.h"
+ #include "xe_device.h"
+ #include "xe_ggtt.h"
+ #include "xe_gt.h"
+ #include "xe_memirq.h"
+ #include "xe_migrate.h"
++#include "xe_mmio.h"
+ #include "xe_pcode.h"
+ #include "xe_sa.h"
++#include "xe_sriov.h"
+ #include "xe_svm.h"
+ #include "xe_tile.h"
++#include "xe_tile_printk.h"
+ #include "xe_tile_sysfs.h"
+ #include "xe_ttm_vram_mgr.h"
+ #include "xe_wa.h"
++#include "xe_wopcm.h"
+ #include "xe_vram.h"
+ #include "xe_vram_types.h"
+ 
+@@ -211,3 +218,48 @@ void xe_tile_migrate_wait(struct xe_tile *tile)
+ {
+ 	xe_migrate_wait(tile->migrate);
+ }
++
++/*
++ * Backport the hardware WOPCM size for DG2 only. Other platforms keep the
++ * existing 6.18 reservation policy, including VFs which cannot read this
++ * register. Cache before the GGTT allocators are initialized.
++ */
++int xe_tile_wopcm_init(struct xe_tile *tile)
++{
++	struct xe_device *xe = tile_to_xe(tile);
++	u32 wopcm_size;
++	u64 val;
++
++	if (xe->info.platform != XE_DG2 || IS_SRIOV_VF(xe))
++		return 0;
++
++	val = xe_mmio_read64_2x32(&tile->mmio, STOLEN_RESERVED);
++	val = REG_FIELD_GET64(WOPCM_SIZE_MASK, val);
++
++	switch (val) {
++	case 0x5 ... 0x6:
++		val--;
++		fallthrough;
++	case 0x0 ... 0x3:
++		wopcm_size = (1U << val) * SZ_1M;
++		break;
++	default:
++		xe_tile_err(tile, "Invalid WOPCM size encoding: %llx\n", val);
++		return -EIO;
++	}
++
++	tile->mem.wopcm_size = wopcm_size;
++	xe_tile_info(tile, "WOPCM size: %uKB\n", wopcm_size / 1024);
++	return 0;
++}
++
++u32 xe_tile_wopcm_size(struct xe_tile *tile)
++{
++	struct xe_device *xe = tile_to_xe(tile);
++
++	if (xe->info.platform != XE_DG2 || IS_SRIOV_VF(xe))
++		return xe_wopcm_size(xe);
++
++	xe_assert(xe, tile->mem.wopcm_size != 0);
++	return tile->mem.wopcm_size;
++}
+diff --git a/drivers/gpu/drm/xe/xe_tile.h b/drivers/gpu/drm/xe/xe_tile.h
+index dceb629..b5af24a 100644
+--- a/drivers/gpu/drm/xe/xe_tile.h
++++ b/drivers/gpu/drm/xe/xe_tile.h
+@@ -18,6 +18,9 @@ int xe_tile_alloc_vram(struct xe_tile *tile);
+ 
+ void xe_tile_migrate_wait(struct xe_tile *tile);
+ 
++int xe_tile_wopcm_init(struct xe_tile *tile);
++u32 xe_tile_wopcm_size(struct xe_tile *tile);
++
+ static inline bool xe_tile_is_root(struct xe_tile *tile)
+ {
+ 	return tile->id == 0;
+diff --git a/drivers/gpu/drm/xe/xe_ttm_stolen_mgr.c b/drivers/gpu/drm/xe/xe_ttm_stolen_mgr.c
+index dc58825..1d30f60 100644
+--- a/drivers/gpu/drm/xe/xe_ttm_stolen_mgr.c
++++ b/drivers/gpu/drm/xe/xe_ttm_stolen_mgr.c
+@@ -22,6 +22,7 @@
+ #include "xe_mmio.h"
+ #include "xe_res_cursor.h"
+ #include "xe_sriov.h"
++#include "xe_tile.h"
+ #include "xe_ttm_stolen_mgr.h"
+ #include "xe_ttm_vram_mgr.h"
+ #include "xe_wa.h"
+@@ -63,6 +64,9 @@ static u32 get_wopcm_size(struct xe_device *xe)
+ 	u32 wopcm_size;
+ 	u64 val;
+ 
++	if (xe->info.platform == XE_DG2 && !IS_SRIOV_VF(xe))
++		return xe_tile_wopcm_size(xe_device_get_root_tile(xe));
++
+ 	val = xe_mmio_read64_2x32(xe_root_tile_mmio(xe), STOLEN_RESERVED);
+ 	val = REG_FIELD_GET64(WOPCM_SIZE_MASK, val);
+ 
+diff --git a/drivers/gpu/drm/xe/xe_wopcm.c b/drivers/gpu/drm/xe/xe_wopcm.c
+index 2fd2a82..c2422af 100644
+--- a/drivers/gpu/drm/xe/xe_wopcm.c
++++ b/drivers/gpu/drm/xe/xe_wopcm.c
+@@ -12,6 +12,7 @@
+ #include "xe_force_wake.h"
+ #include "xe_gt.h"
+ #include "xe_mmio.h"
++#include "xe_tile.h"
+ #include "xe_uc_fw.h"
+ 
+ /**
+@@ -216,7 +217,7 @@ int xe_wopcm_init(struct xe_wopcm *wopcm)
+ 	if (!guc_fw_size)
+ 		return -EINVAL;
+ 
+-	wopcm->size = xe_wopcm_size(xe);
++	wopcm->size = xe_tile_wopcm_size(gt_to_tile(gt));
+ 	drm_dbg(&xe->drm, "WOPCM: %uK\n", wopcm->size / SZ_1K);
+ 
+ 	xe_force_wake_assert_held(gt_to_fw(gt), XE_FW_GT);

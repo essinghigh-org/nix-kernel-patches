@@ -1,0 +1,48 @@
+{
+  description = "Reproducible Nix kernel patch qualification";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+
+  outputs = { nixpkgs, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = import nixpkgs { inherit system; };
+      expectedVersion = "6.18.71";
+      patches = import ./profiles/xe-dg2-wopcm-6.18/patches.nix;
+      base = pkgs.linuxPackages.kernel;
+      qualification = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          {
+            boot.kernelPackages = pkgs.linuxPackages;
+            boot.kernelPatches = patches;
+            boot.supportedFilesystems = [ "zfs" ];
+            networking.hostId = "01234567";
+            system.stateVersion = "26.11";
+          }
+        ];
+      };
+      kernelPackages = qualification.config.boot.kernelPackages;
+      kernel = assert base.version == expectedVersion; kernelPackages.kernel;
+      zfs = assert kernel.version == expectedVersion;
+        kernelPackages.${pkgs.zfs.kernelModuleAttribute};
+      sourceCheck = assert base.version == expectedVersion;
+        pkgs.runCommand "xe-dg2-wopcm-source-check" {
+          nativeBuildInputs = [ pkgs.git pkgs.gnutar pkgs.xz ];
+        } ''
+          tar -xf ${base.src}
+          cd linux-*
+          ${nixpkgs.lib.concatMapStringsSep "\n" (p: ''
+            git apply --check ${p.patch}
+            git apply ${p.patch}
+          '') patches}
+          mkdir -p "$out"
+          printf '%s\n' "Exact kernel source patch check passed" > "$out/result"
+        '';
+    in {
+      packages.${system} = {
+        inherit kernel zfs sourceCheck;
+        kernelModules = kernel.modules;
+        default = kernel;
+      };
+    };
+}
