@@ -17,11 +17,17 @@ Both upstream commits are by Daniele Ceraolo Spurio (Intel), reviewed by Matt Ro
 
 ```sh
 nix build --no-write-lock-file .#sourceCheck
-nix build --no-write-lock-file .#kernel .#kernelModules .#zfs
+nix build --no-write-lock-file .#kernel .#kernelModules .#kernelDev .#zfs
 ```
 
-The first command checks sequential application to the pinned kernel source. The second builds the NixOS-patched kernel, modules (including Xe), and the matching OpenZFS kernel module. CI uses only GitHub-hosted runners with read-only repository access. No binary is signed, published to a cache, or installed by CI.
+The first command checks sequential application to the pinned kernel source. The second builds the NixOS-patched kernel, modules (including Xe), and the matching OpenZFS kernel module. CI runs on GitHub-hosted runners on pushes to repository-owned branches (not fork PRs). After the exact module checks pass, it publishes a signed binary cache as a prerelease, using a unique per-run signing key that is destroyed after use. No deployment occurs.
 
 Use the patch files only on the qualified baseline or requalify a new kernel version. Compile success does not establish functioning GPU resume on physical hardware.
 
 Before a physical trial: preserve the existing boot entry, keep firmware constant, ensure storage and console access, build the complete target closure, and perform an attended boot. Verify the actual booted kernel, ZFS module and pool health; repeat runtime suspend/resume and media encoder/decoder tests, compare power and kernel logs, and roll back if stability regresses. Never deploy or reboot unattended from this repository.
+
+## Consuming the flake and cache
+
+Pin the repository to the exact qualified commit (not a floating branch), and import `nixosModules.xe-dg2-wopcm-6_18` in the consumer's NixOS modules. The module pins the source kernel package set to this flake and asserts the exact kernel and ZFS derivation identities. It does not copy patches into the consumer or change firmware or boot parameters.
+
+Each successful build publishes a unique prerelease named `kernel-<commit>-<run-id>-<attempt>`. Its `manifest.json` lists the exact output paths and per-run cache public key. Verify the release tag, commit, successful run and manifest through GitHub before explicitly trusting the key. Use the release asset root as a Nix substituter, i.e. `https://github.com/essinghigh-org/nix-kernel-patches/releases/download/<tag>`. Pin the verified key and cache URL in the consumer; retain the normal NixOS cache for dependencies. A flake alone reuses the recipe, not the compiled binaries. The release cache is what avoids rebuilding them.
