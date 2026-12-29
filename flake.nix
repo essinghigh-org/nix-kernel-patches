@@ -6,11 +6,11 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      expectedVersion = "6.18.71";
-      patches = import ./profiles/xe-dg2-wopcm-6.18/patches.nix;
-      base = pkgs.linuxPackages.kernel;
+      expectedVersion = "7.3.11";
+      patches = import ./profiles/xe-dg2-wopcm-7.3/patches.nix;
+      base = pkgs.linuxPackages_7_3.kernel;
       profile = {
-        boot.kernelPackages = pkgs.linuxPackages;
+        boot.kernelPackages = pkgs.linuxPackages_7_3;
         boot.kernelPatches = patches;
       };
       qualification = nixpkgs.lib.nixosSystem {
@@ -49,7 +49,7 @@
         kernelDev = kernel.dev;
         default = kernel;
       };
-      nixosModules.xe-dg2-wopcm-6_18 = { config, ... }: {
+      nixosModules.xe-dg2-wopcm-7_3 = { config, ... }: {
         imports = [ profile ];
         assertions = [
           {

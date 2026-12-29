@@ -33,20 +33,19 @@ jobs:
           extra_nix_config: |
             accept-flake-config = false
       - name: Verify exact source and patch order
-        run: nix build --no-write-lock-file --no-link .#sourceCheck
+        run: nix build -L --no-write-lock-file --no-link .#sourceCheck
       - name: Build kernel and matching ZFS module
-        run: nix build --no-write-lock-file --no-link .#kernel .#kernelModules .#kernelDev .#zfs
+        id: build
+        run: nix build -L --no-write-lock-file --no-link .#kernel .#kernelModules .#kernelDev .#zfs
       - name: Verify Xe and ZFS module release
+        id: verify
         shell: bash
         run: |
-          set -euo pipefail
-          xe="$(find "$(nix path-info .#kernelModules)" -name 'xe.ko*' -print -quit)"
-          zfs="$(find "$(nix path-info .#zfs)" -name 'zfs.ko*' -print -quit)"
-          test -n "$xe" && test -n "$zfs"
-          modinfo -F vermagic "$xe" | grep -E '^6\.18\.71( |$)'
-          modinfo -F vermagic "$zfs" | grep -E '^6\.18\.71( |$)'
-          modinfo -F version "$zfs" | grep -E '^2\.4\.5(-|$)'
+          bash scripts/verify-module-release.sh "$(nix path-info .#kernelModules)" "$(nix path-info .#zfs)" 7.3.11 2.4.5
       - name: Export signed binary cache
+        id: export
+        # Preserve compiled outputs as a draft even if verification fails.
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -72,7 +71,9 @@ jobs:
             --arg public_key "$(cat "$cache/cache-public-key")" \
             '{commit:$commit,run_id:$run_id,run_attempt:$run_attempt,kernel:$kernel,modules:$modules,dev:$dev,zfs:$zfs,public_key:$public_key}' \
             > "$cache/manifest.json"
-      - name: Publish immutable-by-name candidate cache
+      - name: Stage candidate cache as draft release
+        id: stage
+        if: ${{ !cancelled() && steps.export.conclusion == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -85,5 +86,14 @@ jobs:
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --prerelease --draft --title "Experimental kernel cache $GITHUB_SHA" \
             --notes "Exact checked commit: $GITHUB_SHA. Run: $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT. Not hardware-qualified." "${assets[@]}"
+      - name: Publish qualified candidate cache
+        if: ${{ success() && steps.verify.conclusion == 'success' && steps.stage.conclusion == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="kernel-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cache="$RUNNER_TEMP/kernel-cache"
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
           curl -fsSL --retry 8 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/manifest.json" | cmp - "$cache/manifest.json"
