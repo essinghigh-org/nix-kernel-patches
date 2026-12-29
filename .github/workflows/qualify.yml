@@ -34,6 +34,11 @@ jobs:
             accept-flake-config = false
       - name: Verify exact source and patch order
         run: nix build -L --no-write-lock-file --no-link .#sourceCheck
+      - name: Check selected ZFS module identity
+        run: test "$(nix eval --impure --json --file scripts/check-module-selection.nix)" = true
+      - name: Reuse previously verified binaries when derivations match
+        shell: bash
+        run: bash scripts/reuse-qualified-cache.sh
       - name: Build kernel and matching ZFS module
         id: build
         run: nix build -L --no-write-lock-file --no-link .#kernel .#kernelModules .#kernelDev .#zfs
@@ -95,5 +100,12 @@ jobs:
           set -euo pipefail
           tag="kernel-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cache="$RUNNER_TEMP/kernel-cache"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir "$tmp"
+          cmp "$tmp/manifest.json" "$cache/manifest.json"
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
-          curl -fsSL --retry 8 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/manifest.json" | cmp - "$cache/manifest.json"
+          if ! curl -fsSL --retry 8 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/manifest.json" | cmp - "$cache/manifest.json"; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=true
+            exit 1
+          fi

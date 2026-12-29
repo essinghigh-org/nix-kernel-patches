@@ -57,7 +57,7 @@
             message = "The selected kernel differs from the qualified DG2 kernel derivation.";
           }
           {
-            assertion = config.boot.kernelPackages.${pkgs.zfs.kernelModuleAttribute}.drvPath == zfs.drvPath;
+            assertion = !config.boot.zfs.enabled || config.boot.zfs.modulePackage.drvPath == zfs.drvPath;
             message = "The selected ZFS module differs from the qualified DG2 ZFS derivation.";
           }
         ];
