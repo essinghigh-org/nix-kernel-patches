@@ -1,0 +1,111 @@
+name: Kernel qualification and binary cache
+on:
+  push:
+    branches:
+      - '**'
+      - '!master'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  qualify:
+    # Pushes to this repository require collaborator access. Never publish from
+    # a fork pull request. Manual runs on master are supported.
+    if: github.repository == 'essinghigh-org/nix-kernel-patches'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free space for the kernel build
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = false
+      - name: Verify exact source and patch order
+        run: nix build -L --no-write-lock-file --no-link .#sourceCheck
+      - name: Check selected ZFS module identity
+        run: test "$(nix eval --impure --json --file scripts/check-module-selection.nix)" = true
+      - name: Reuse previously verified binaries when derivations match
+        shell: bash
+        run: bash scripts/reuse-qualified-cache.sh
+      - name: Build kernel and matching ZFS module
+        id: build
+        run: nix build -L --no-write-lock-file --no-link .#kernel .#kernelModules .#kernelDev .#zfs
+      - name: Verify Xe and ZFS module release
+        id: verify
+        shell: bash
+        run: |
+          bash scripts/verify-module-release.sh "$(nix path-info .#kernelModules)" "$(nix path-info .#zfs)" 7.3.11 2.4.5
+      - name: Export signed binary cache
+        id: export
+        # Preserve compiled outputs as a draft even if verification fails.
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tag="kernel-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cache="$RUNNER_TEMP/kernel-cache"
+          mkdir -p "$cache"
+          nix-store --generate-binary-cache-key "$tag" "$tmp/key" "$cache/cache-public-key"
+          mapfile -t paths < <(nix path-info .#kernel .#kernelModules .#kernelDev .#zfs)
+          test "${#paths[@]}" -eq 4
+          nix copy --to "file://$cache?compression=zstd&secret-key=$tmp/key" "${paths[@]}"
+          python3 scripts/flatten-cache.py "$cache"
+          nix store verify --store "file://$cache" --sigs-needed 1 \
+            --option trusted-public-keys "$(cat "$cache/cache-public-key")" "${paths[@]}"
+          jq -n --arg commit "$GITHUB_SHA" --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg kernel "$(nix path-info .#kernel)" \
+            --arg modules "$(nix path-info .#kernelModules)" \
+            --arg dev "$(nix path-info .#kernelDev)" \
+            --arg zfs "$(nix path-info .#zfs)" \
+            --arg public_key "$(cat "$cache/cache-public-key")" \
+            '{commit:$commit,run_id:$run_id,run_attempt:$run_attempt,kernel:$kernel,modules:$modules,dev:$dev,zfs:$zfs,public_key:$public_key}' \
+            > "$cache/manifest.json"
+      - name: Stage candidate cache as draft release
+        id: stage
+        if: ${{ !cancelled() && steps.export.conclusion == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="kernel-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cache="$RUNNER_TEMP/kernel-cache"
+          mapfile -d '' -t assets < <(find "$cache" -maxdepth 1 -type f -print0)
+          test "${#assets[@]}" -le 1000
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --draft --title "Experimental kernel cache $GITHUB_SHA" \
+            --notes "Exact checked commit: $GITHUB_SHA. Run: $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT. Not hardware-qualified." "${assets[@]}"
+      - name: Publish qualified candidate cache
+        if: ${{ success() && steps.verify.conclusion == 'success' && steps.stage.conclusion == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="kernel-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cache="$RUNNER_TEMP/kernel-cache"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir "$tmp"
+          cmp "$tmp/manifest.json" "$cache/manifest.json"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          if ! curl -fsSL --retry 8 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/manifest.json" | cmp - "$cache/manifest.json"; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=true
+            exit 1
+          fi
