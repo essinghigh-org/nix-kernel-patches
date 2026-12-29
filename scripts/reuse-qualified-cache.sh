@@ -20,5 +20,15 @@ for i in "${!attrs[@]}"; do
     exit 0
   fi
 done
-nix copy --from "$url" --option extra-trusted-public-keys "$key" --option require-sigs true "${paths[@]}"
+# Stage a complete signed copy separately. If acquisition fails, none of its
+# contents reach the build store and the ordinary source build remains viable.
+scratch="$(mktemp -d)"
+trap 'chmod -R u+w "$scratch" 2>/dev/null || :; rm -rf "$scratch"' EXIT
+store="local?root=$scratch"
+if ! nix copy --from "$url" --to "$store" --option trusted-public-keys "$key" --option require-sigs true "${paths[@]}"; then
+  echo "::warning::Pinned cache acquisition failed; discarding staged contents and building from source."
+  exit 0
+fi
+nix store verify --store "$store" --sigs-needed 1 --option trusted-public-keys "$key" "${paths[@]}"
+nix copy --from "$store" --option extra-trusted-public-keys "$key" --option require-sigs true "${paths[@]}"
 nix store verify --sigs-needed 1 --option trusted-public-keys "$key" "${paths[@]}"
